@@ -42,4 +42,12 @@ export declare class EufyRobovacMatterPlatform implements DynamicPlatformPlugin 
      * means the defaults live in memory for this run and are retried next time.
      */
     private seedDefaultRooms;
+    /**
+     * Persist a room list read from the robot into config.json for the device
+     * at `index`, the same careful way as `seedDefaultRooms`: the file is
+     * re-read so a concurrent edit is respected, and only untouched `Room N`
+     * placeholders are replaced - a name the user typed is never overwritten
+     * (see `mergeDiscoveredRooms`). Best-effort.
+     */
+    private saveDiscoveredRooms;
 }

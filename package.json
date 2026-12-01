@@ -1,7 +1,7 @@
 {
   "name": "homebridge-eufy-clean-robovac-matter",
   "displayName": "Homebridge Eufy RoboVac (Matter)",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "Homebridge 2.x plugin that exposes a Eufy RoboVac as a native Matter Robotic Vacuum Cleaner, over the eufy cloud plus your LAN (novel models e.g. L60) or local Tuya LAN only (legacy models).",
   "main": "dist/index.js",
   "repository": {

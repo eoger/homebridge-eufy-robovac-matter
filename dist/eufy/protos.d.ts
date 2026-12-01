@@ -21,6 +21,8 @@ export declare function encodeModeCtrl(method: number, autoCleanTimes?: number):
 /** Encode a START_SELECT_ROOMS_CLEAN ModeCtrlRequest for the given room IDs. */
 export declare function encodeRoomClean(method: number, roomIds: number[], mapId?: number): string;
 export interface DecodedWorkStatus {
+    /** Cleaning mode name (e.g. `AUTO`, `SELECT_ROOM`), or undefined when the robot sent none. */
+    mode?: string | number;
     state?: string;
     chargingDone?: boolean;
     cleaningPaused?: boolean;

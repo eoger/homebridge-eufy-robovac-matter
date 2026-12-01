@@ -14,7 +14,7 @@
  */
 import type { Logger } from '../robovac-api';
 import { EufyCloudSession } from '../eufy/eufy-login';
-import { type CleanModeOption, type ServiceAreaDef, type VacuumBackend, type VacuumState } from './backend';
+import { type CleanModeOption, type DiscoveredRooms, type RoomSource, type ServiceAreaDef, type VacuumBackend, type VacuumState } from './backend';
 export interface EufyCloudConfig {
     name: string;
     email: string;
@@ -39,19 +39,33 @@ export interface EufyCloudConfig {
     deviceIp?: string;
     /** Tuya LAN protocol version for the local link (default 3.3). */
     protocolVersion?: string;
+    /** Log the room id sent and the robot's reported mode for each room clean (see `RoomDiscoveryLog`). */
+    roomDiscovery?: boolean;
+    /**
+     * Called with a room list read from the robot (already cleaned up) so the
+     * owner can save it; only used when the backend was given a `RoomSource`.
+     */
+    persistRooms?: (discovered: DiscoveredRooms) => void;
 }
 /** Build the per-account session-cache path used by every backend of that account. */
 export declare function sessionFilePath(storagePath: string | undefined, email: string): string | undefined;
 export declare class EufyCloudBackend implements VacuumBackend {
     private readonly config;
     private readonly log;
+    private readonly roomSource?;
     readonly kind: string;
     readonly cleanModes: CleanModeOption[];
     private readonly session;
-    private readonly serviceArea;
+    private serviceArea;
+    private rooms;
+    /** Map id sent with room cleans: the configured one, else the one read from the robot. */
+    private mapId;
     private selectedRoomIds;
     private readonly listeners;
+    private readonly serviceAreaListeners;
+    private readonly discovery?;
     private pollTimer?;
+    private roomSyncTimer?;
     private postCommandTimer?;
     /** Latest known value of every DP, merged from cloud reads and LAN pushes. */
     private dps;
@@ -60,13 +74,26 @@ export declare class EufyCloudBackend implements VacuumBackend {
     private readonly local?;
     private localKey?;
     private lastCloudReadAt;
-    constructor(config: EufyCloudConfig, log: Logger);
+    /**
+     * `roomSource` is optional: when given, the robot's real room list is read
+     * through it on start and then hourly (see `syncRooms`). Nothing provides
+     * one today, in which case rooms come from the config alone.
+     */
+    constructor(config: EufyCloudConfig, log: Logger, roomSource?: RoomSource | undefined);
     /** Read the robot's record from the cloud and fold it into the DP cache. */
     private readCloud;
     private getLocalKey;
     private onLocalDps;
     private onLocalConnectionChange;
     getServiceArea(): ServiceAreaDef | null;
+    onServiceAreaChange(listener: (def: ServiceAreaDef) => void): void;
+    /**
+     * Read the robot's room list through the `RoomSource` (when there is one)
+     * and adopt it: names the user typed are kept, untouched `Room N`
+     * placeholders take the robot's names (see `mergeDiscoveredRooms`). The
+     * result is handed to `persistRooms` for saving. Never throws.
+     */
+    syncRooms(): Promise<void>;
     selectAreas(areaIds: number[]): Promise<void>;
     start(): Promise<void>;
     stop(): Promise<void>;

@@ -22,7 +22,9 @@ export declare const LOCAL_RECONNECT_MAX_MS = 60000;
 /** After a failed eufy login, wait this long before the next attempt; doubles per failure up to the ceiling (ms). */
 export declare const LOGIN_RETRY_MIN_MS = 120000;
 export declare const LOGIN_RETRY_MAX_MS = 3600000;
-/** Battery percentage at or below which the battery is reported as low. */
+/** How often the robot's room list is re-read, when a backend has a way to read it (ms). */
+export declare const ROOM_SYNC_INTERVAL_MS = 3600000;
+/** Battery percentage at or below which the charge level is reported as "critical". */
 export declare const LOW_BATTERY_THRESHOLD = 10;
 /** Battery percentage at or below which the charge level is reported as "warning". */
 export declare const WARNING_BATTERY_THRESHOLD = 20;

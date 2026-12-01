@@ -20,6 +20,7 @@ const eufy_cloud_backend_1 = require("./backends/eufy-cloud-backend");
 const constants_1 = require("./eufy/constants");
 const eufy_login_1 = require("./eufy/eufy-login");
 const matter_vacuum_1 = require("./matter-vacuum");
+const rooms_1 = require("./rooms");
 const settings_1 = require("./settings");
 /**
  * Rooms seeded into a cloud device the first time it is configured (when the
@@ -150,6 +151,7 @@ class EufyRobovacMatterPlatform {
             const password = typeof entry.password === 'string' ? entry.password : '';
             const mop = entry.mop === true;
             const localControl = entry.localControl !== false;
+            const roomDiscovery = entry.roomDiscovery === true;
             // A missing `rooms` key means this cloud device has never been
             // configured for Service Area, so seed a few editable defaults.
             // A present key (even an empty array) is the user's choice and is
@@ -187,7 +189,11 @@ class EufyRobovacMatterPlatform {
                 devices.push({
                     name,
                     serial: deviceId,
-                    backend: new eufy_cloud_backend_1.EufyCloudBackend({ name, email, password, deviceId, mop, rooms, mapId, session, localControl, deviceIp, protocolVersion, storagePath: this.api.user.storagePath() }, this.log),
+                    backend: new eufy_cloud_backend_1.EufyCloudBackend({
+                        name, email, password, deviceId, mop, rooms, mapId, session, localControl, deviceIp, protocolVersion, roomDiscovery,
+                        storagePath: this.api.user.storagePath(),
+                        persistRooms: (discovered) => this.saveDiscoveredRooms(index, name, discovered),
+                    }, this.log),
                 });
                 continue;
             }
@@ -237,6 +243,28 @@ class EufyRobovacMatterPlatform {
         catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             this.log.warn(`Could not seed default rooms for "${name}" into config.json: ${message}`);
+        }
+    }
+    /**
+     * Persist a room list read from the robot into config.json for the device
+     * at `index`, the same careful way as `seedDefaultRooms`: the file is
+     * re-read so a concurrent edit is respected, and only untouched `Room N`
+     * placeholders are replaced - a name the user typed is never overwritten
+     * (see `mergeDiscoveredRooms`). Best-effort.
+     */
+    saveDiscoveredRooms(index, name, discovered) {
+        try {
+            const configPath = this.api.user.configPath();
+            const cfg = JSON.parse((0, node_fs_1.readFileSync)(configPath, 'utf8'));
+            if (!(0, rooms_1.applyDiscoveredRoomsToConfig)(cfg, settings_1.PLATFORM_NAME, index, name, discovered)) {
+                return;
+            }
+            (0, node_fs_1.writeFileSync)(configPath, JSON.stringify(cfg, null, 4), 'utf8');
+            this.log.info(`Saved the room names read from "${name}" into config.json (names you typed were kept).`);
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.log.warn(`Could not save the room names read from "${name}" into config.json: ${message}`);
         }
     }
 }
