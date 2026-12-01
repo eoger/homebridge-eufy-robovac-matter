@@ -45,6 +45,14 @@ const WORK_STATUS_PROTO = `
 syntax = "proto3";
 package proto.cloud;
 message WorkStatus {
+  message Mode {
+    enum Value {
+      AUTO = 0; SELECT_ROOM = 1; SELECT_ZONE = 2; SPOT = 3; FAST_MAPPING = 4;
+      GLOBAL_CRUISE = 5; ZONES_CRUISE = 6; POINT_CRUISE = 7; SCENE = 8; SMART_FOLLOW = 9;
+    }
+    Value value = 1;
+  }
+  Mode mode = 1;
   enum State {
     STANDBY = 0; SLEEP = 1; FAULT = 2; CHARGING = 3; FAST_MAPPING = 4;
     CLEANING = 5; REMOTE_CTRL = 6; GO_HOME = 7; CRUISIING = 8;
@@ -128,6 +136,8 @@ export function encodeRoomClean(method: number, roomIds: number[], mapId?: numbe
 }
 
 export interface DecodedWorkStatus {
+    /** Cleaning mode name (e.g. `AUTO`, `SELECT_ROOM`), or undefined when the robot sent none. */
+    mode?: string | number;
     state?: string;
     chargingDone?: boolean;
     cleaningPaused?: boolean;
@@ -137,11 +147,14 @@ export interface DecodedWorkStatus {
 export function decodeWorkStatus(base64Value: string): DecodedWorkStatus {
     const buffer = Buffer.from(base64Value, 'base64');
     const decoded = WorkStatus.toObject(WorkStatus.decodeDelimited(buffer), toObjectOpts) as {
+        mode?: { value?: string | number };
         state?: string;
         charging?: { state?: string };
         cleaning?: { state?: string };
     };
     return {
+        // proto3 leaves out a default value, so a mode message with no value is AUTO (0).
+        mode: decoded.mode ? decoded.mode.value ?? 'AUTO' : undefined,
         state: decoded.state,
         chargingDone: decoded.charging?.state === 'DONE',
         cleaningPaused: decoded.cleaning?.state === 'PAUSED',

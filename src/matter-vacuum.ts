@@ -243,6 +243,14 @@ export async function registerEufyMatterVacuum(
                 }
             },
         };
+        // The room list can change while running (a backend that learns the
+        // robot's real rooms). Ids may have changed with it, so the selection
+        // is dropped along with the old list.
+        backend.onServiceAreaChange?.((def) => {
+            matter.updateAccessoryState(uuid, 'serviceArea', { ...serviceAreaAttributes(def), selectedAreas: [] }).catch((error: unknown) => {
+                log.debug(`[${info.name}] failed to update the Matter room list:`, error);
+            });
+        });
     }
 
     await matter.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);

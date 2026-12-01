@@ -17,12 +17,22 @@ import crypto from 'crypto';
 import path from 'path';
 
 import type { Logger } from '../robovac-api';
-import { CLOUD_POLL_INTERVAL_MS, CLOUD_POST_COMMAND_REFRESH_MS, CLOUD_RESYNC_INTERVAL_MS } from '../settings';
+import { CLOUD_POLL_INTERVAL_MS, CLOUD_POST_COMMAND_REFRESH_MS, CLOUD_RESYNC_INTERVAL_MS, ROOM_SYNC_INTERVAL_MS } from '../settings';
 import { CONTROL_METHOD, NOVEL_CLEAN_SPEEDS, NOVEL_DPS, friendlyError } from '../eufy/constants';
 import { EufyCloudSession } from '../eufy/eufy-login';
 import { NovelLocalLink, type DpsMap, type DpsWrite } from '../eufy/novel-local';
 import { CLEAN_TYPE, MOP_LEVEL_HIGH, decodeCleanType, decodeErrorCode, decodeWorkStatus, encodeCleanParam, encodeModeCtrl, encodeRoomClean } from '../eufy/protos';
-import { CLEAN_MODE_TAG_MOP, CLEAN_MODE_TAG_VACUUM, type CleanModeOption, type ServiceAreaDef, type VacuumBackend, type VacuumState } from './backend';
+import { RoomDiscoveryLog, mergeDiscoveredRooms, normalizeDiscoveredRooms, type RoomDef } from '../rooms';
+import {
+    CLEAN_MODE_TAG_MOP,
+    CLEAN_MODE_TAG_VACUUM,
+    type CleanModeOption,
+    type DiscoveredRooms,
+    type RoomSource,
+    type ServiceAreaDef,
+    type VacuumBackend,
+    type VacuumState,
+} from './backend';
 
 export interface EufyCloudConfig {
     name: string;
@@ -45,6 +55,13 @@ export interface EufyCloudConfig {
     deviceIp?: string;
     /** Tuya LAN protocol version for the local link (default 3.3). */
     protocolVersion?: string;
+    /** Log the room id sent and the robot's reported mode for each room clean (see `RoomDiscoveryLog`). */
+    roomDiscovery?: boolean;
+    /**
+     * Called with a room list read from the robot (already cleaned up) so the
+     * owner can save it; only used when the backend was given a `RoomSource`.
+     */
+    persistRooms?: (discovered: DiscoveredRooms) => void;
 }
 
 /** Build the per-account session-cache path used by every backend of that account. */
@@ -54,13 +71,12 @@ export function sessionFilePath(storagePath: string | undefined, email: string):
         : undefined;
 }
 
-function buildServiceArea(config: EufyCloudConfig): ServiceAreaDef | null {
-    if (!config.rooms || config.rooms.length === 0) {
+function buildServiceArea(rooms: RoomDef[] | undefined, mapId: number | undefined): ServiceAreaDef | null {
+    if (!rooms || rooms.length === 0) {
         return null;
     }
-    const mapId = config.mapId ?? null;
-    const areas = config.rooms.map((r) => ({ areaId: r.id, mapId, name: r.name }));
-    return { areas, maps: config.mapId !== undefined ? [{ mapId: config.mapId, name: 'Map' }] : [] };
+    const areas = rooms.map((r) => ({ areaId: r.id, mapId: mapId ?? null, name: r.name }));
+    return { areas, maps: mapId !== undefined ? [{ mapId, name: 'Map' }] : [] };
 }
 
 // Suction clean modes (vacuum-only), index-aligned with NOVEL_CLEAN_SPEEDS.
@@ -94,10 +110,16 @@ export class EufyCloudBackend implements VacuumBackend {
     readonly cleanModes: CleanModeOption[];
 
     private readonly session: EufyCloudSession;
-    private readonly serviceArea: ServiceAreaDef | null;
+    private serviceArea: ServiceAreaDef | null;
+    private rooms: RoomDef[] | undefined;
+    /** Map id sent with room cleans: the configured one, else the one read from the robot. */
+    private mapId: number | undefined;
     private selectedRoomIds: number[] = [];
     private readonly listeners: Array<(state: VacuumState) => void> = [];
+    private readonly serviceAreaListeners: Array<(def: ServiceAreaDef) => void> = [];
+    private readonly discovery?: RoomDiscoveryLog;
     private pollTimer?: NodeJS.Timeout;
+    private roomSyncTimer?: NodeJS.Timeout;
     private postCommandTimer?: NodeJS.Timeout;
 
     /** Latest known value of every DP, merged from cloud reads and LAN pushes. */
@@ -108,12 +130,26 @@ export class EufyCloudBackend implements VacuumBackend {
     private localKey?: string;
     private lastCloudReadAt = 0;
 
-    constructor(private readonly config: EufyCloudConfig, private readonly log: Logger) {
+    /**
+     * `roomSource` is optional: when given, the robot's real room list is read
+     * through it on start and then hourly (see `syncRooms`). Nothing provides
+     * one today, in which case rooms come from the config alone.
+     */
+    constructor(
+        private readonly config: EufyCloudConfig,
+        private readonly log: Logger,
+        private readonly roomSource?: RoomSource,
+    ) {
         // Cache the session per account (shared by same-account robots) to minimise logins.
         this.session = config.session
             ?? new EufyCloudSession(config.email, config.password, log, sessionFilePath(config.storagePath, config.email));
         this.cleanModes = config.mop ? MOP_MODES : SUCTION_MODES;
-        this.serviceArea = buildServiceArea(config);
+        this.rooms = config.rooms;
+        this.mapId = config.mapId;
+        this.serviceArea = buildServiceArea(this.rooms, this.mapId);
+        if (config.roomDiscovery) {
+            this.discovery = new RoomDiscoveryLog(this.rooms ?? [], this.mapId);
+        }
         if (config.localControl !== false) {
             this.local = new NovelLocalLink(
                 {
@@ -180,6 +216,53 @@ export class EufyCloudBackend implements VacuumBackend {
         return this.serviceArea;
     }
 
+    onServiceAreaChange(listener: (def: ServiceAreaDef) => void): void {
+        this.serviceAreaListeners.push(listener);
+    }
+
+    /**
+     * Read the robot's room list through the `RoomSource` (when there is one)
+     * and adopt it: names the user typed are kept, untouched `Room N`
+     * placeholders take the robot's names (see `mergeDiscoveredRooms`). The
+     * result is handed to `persistRooms` for saving. Never throws.
+     */
+    async syncRooms(): Promise<void> {
+        if (!this.roomSource) {
+            return;
+        }
+        try {
+            const discovered = await this.roomSource.fetchRooms();
+            if (!discovered) {
+                return;
+            }
+            const rooms = normalizeDiscoveredRooms(discovered.rooms);
+            if (rooms.length === 0) {
+                return;
+            }
+            const discoveredMapId = Number.isInteger(discovered.mapId) ? discovered.mapId : undefined;
+            const merged = mergeDiscoveredRooms(this.rooms, rooms) as RoomDef[] | null;
+            // A map id typed into the config wins over the one read from the robot.
+            const mapId = this.config.mapId ?? discoveredMapId;
+            if (merged || mapId !== this.mapId) {
+                this.rooms = merged ?? this.rooms;
+                this.mapId = mapId;
+                this.serviceArea = buildServiceArea(this.rooms, this.mapId);
+                this.selectedRoomIds = [];
+                if (merged) {
+                    this.log.info(`[${this.config.name}] Rooms read from the robot: ${merged.map((r) => `${r.id} "${r.name}"`).join(', ')}.`);
+                }
+                if (this.serviceArea) {
+                    for (const listener of this.serviceAreaListeners) {
+                        listener(this.serviceArea);
+                    }
+                }
+            }
+            this.config.persistRooms?.({ mapId: discovered.mapId, rooms });
+        } catch (error) {
+            this.log.debug(`[${this.config.name}] reading the room list failed:`, error);
+        }
+    }
+
     async selectAreas(areaIds: number[]): Promise<void> {
         const valid = new Set((this.serviceArea?.areas ?? []).map((a) => a.areaId));
         this.selectedRoomIds = areaIds.filter((id) => valid.has(id));
@@ -203,11 +286,22 @@ export class EufyCloudBackend implements VacuumBackend {
             this.refresh().catch((error) => this.log.debug(`[${this.config.name}] cloud status poll failed:`, error));
         }, CLOUD_POLL_INTERVAL_MS);
         this.pollTimer.unref();
+        if (this.discovery) {
+            this.log.info(`[${this.config.name}] ${this.discovery.intro()}`);
+        }
+        if (this.roomSource) {
+            void this.syncRooms();
+            this.roomSyncTimer = setInterval(() => void this.syncRooms(), ROOM_SYNC_INTERVAL_MS);
+            this.roomSyncTimer.unref();
+        }
     }
 
     async stop(): Promise<void> {
         if (this.pollTimer) {
             clearInterval(this.pollTimer);
+        }
+        if (this.roomSyncTimer) {
+            clearInterval(this.roomSyncTimer);
         }
         if (this.postCommandTimer) {
             clearTimeout(this.postCommandTimer);
@@ -269,6 +363,10 @@ export class EufyCloudBackend implements VacuumBackend {
         if (typeof workRaw === 'string' && workRaw) {
             try {
                 const ws = decodeWorkStatus(workRaw);
+                const discoveryLine = this.discovery?.workStatus(ws);
+                if (discoveryLine) {
+                    this.log.info(`[${this.config.name}] ${discoveryLine}`);
+                }
                 activity = this.stateToActivity(ws.state, !!ws.cleaningPaused, !!ws.chargingDone, batteryLevel);
             } catch (e) {
                 this.log.debug(`[${this.config.name}] could not decode work-status dp:`, e);
@@ -366,9 +464,13 @@ export class EufyCloudBackend implements VacuumBackend {
 
     async startCleaning(): Promise<void> {
         if (this.serviceArea && this.selectedRoomIds.length > 0) {
+            const roomIds = [...this.selectedRoomIds];
             await this.send({
-                [NOVEL_DPS.PLAY_PAUSE]: encodeRoomClean(CONTROL_METHOD.START_SELECT_ROOMS_CLEAN, this.selectedRoomIds, this.config.mapId),
+                [NOVEL_DPS.PLAY_PAUSE]: encodeRoomClean(CONTROL_METHOD.START_SELECT_ROOMS_CLEAN, roomIds, this.mapId),
             });
+            if (this.discovery) {
+                this.log.info(`[${this.config.name}] ${this.discovery.commandSent(roomIds)}`);
+            }
             return;
         }
         await this.send({ [NOVEL_DPS.PLAY_PAUSE]: encodeModeCtrl(CONTROL_METHOD.START_AUTO_CLEAN, 1) });

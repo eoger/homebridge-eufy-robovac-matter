@@ -52,6 +52,24 @@ export interface ServiceAreaDef {
     maps: Array<{ mapId: number; name: string }>;
 }
 
+/** A room list read from the robot itself (see `RoomSource`). */
+export interface DiscoveredRooms {
+    /** The robot's local map id: the one room-clean commands accept. */
+    mapId: number;
+    rooms: Array<{ id: number; name: string }>;
+}
+
+/**
+ * Something that can read the robot's real room list. A backend that is given
+ * one uses it to replace placeholder room names; without one (the only case
+ * today - no transport that can read the map is implemented) rooms come from
+ * the config alone.
+ */
+export interface RoomSource {
+    /** The current room list, or null when it could not be read this time. */
+    fetchRooms(): Promise<DiscoveredRooms | null>;
+}
+
 export interface VacuumState {
     activity: VacuumActivity;
     /** 0-100, or -1 when unknown. */
@@ -100,4 +118,6 @@ export interface VacuumBackend {
     getServiceArea?(): ServiceAreaDef | null;
     /** Remember which areas the user selected (used by the next startCleaning). */
     selectAreas?(areaIds: number[]): Promise<void>;
+    /** Register a listener invoked when the Service Area definition changes while running. */
+    onServiceAreaChange?(listener: (def: ServiceAreaDef) => void): void;
 }

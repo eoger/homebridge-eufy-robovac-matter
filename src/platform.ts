@@ -16,13 +16,14 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 import type { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig } from 'homebridge';
 
-import type { VacuumBackend } from './backends/backend';
+import type { DiscoveredRooms, VacuumBackend } from './backends/backend';
 import { TuyaLocalBackend } from './backends/tuya-local-backend';
 import { EufyCloudBackend, sessionFilePath } from './backends/eufy-cloud-backend';
 import { NOVEL_DPS } from './eufy/constants';
 import { EufyCloudSession } from './eufy/eufy-login';
 import type { TuyaDeviceRecord } from './eufy/tuya-cloud';
 import { registerEufyMatterVacuum } from './matter-vacuum';
+import { applyDiscoveredRoomsToConfig } from './rooms';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 
 interface DeviceEntry {
@@ -175,6 +176,7 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
             const password = typeof entry.password === 'string' ? entry.password : '';
             const mop = entry.mop === true;
             const localControl = entry.localControl !== false;
+            const roomDiscovery = entry.roomDiscovery === true;
             // A missing `rooms` key means this cloud device has never been
             // configured for Service Area, so seed a few editable defaults.
             // A present key (even an empty array) is the user's choice and is
@@ -216,8 +218,14 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
                     name,
                     serial: deviceId,
                     backend: new EufyCloudBackend(
-                        { name, email, password, deviceId, mop, rooms, mapId, session, localControl, deviceIp, protocolVersion, storagePath: this.api.user.storagePath() },
+                        {
+                            name, email, password, deviceId, mop, rooms, mapId, session, localControl, deviceIp, protocolVersion, roomDiscovery,
+                            storagePath: this.api.user.storagePath(),
+                            persistRooms: (discovered) => this.saveDiscoveredRooms(index, name, discovered),
+                        },
                         this.log,
+                        // No RoomSource: nothing can read the room list from these
+                        // robots yet, so room names come from the config alone.
                     ),
                 });
                 continue;
@@ -272,6 +280,28 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
         } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error);
             this.log.warn(`Could not seed default rooms for "${name}" into config.json: ${message}`);
+        }
+    }
+
+    /**
+     * Persist a room list read from the robot into config.json for the device
+     * at `index`, the same careful way as `seedDefaultRooms`: the file is
+     * re-read so a concurrent edit is respected, and only untouched `Room N`
+     * placeholders are replaced - a name the user typed is never overwritten
+     * (see `mergeDiscoveredRooms`). Best-effort.
+     */
+    private saveDiscoveredRooms(index: number, name: string, discovered: DiscoveredRooms): void {
+        try {
+            const configPath = this.api.user.configPath();
+            const cfg: unknown = JSON.parse(readFileSync(configPath, 'utf8'));
+            if (!applyDiscoveredRoomsToConfig(cfg, PLATFORM_NAME, index, name, discovered)) {
+                return;
+            }
+            writeFileSync(configPath, JSON.stringify(cfg, null, 4), 'utf8');
+            this.log.info(`Saved the room names read from "${name}" into config.json (names you typed were kept).`);
+        } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.log.warn(`Could not save the room names read from "${name}" into config.json: ${message}`);
         }
     }
 }
