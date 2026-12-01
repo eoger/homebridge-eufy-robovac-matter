@@ -161,16 +161,20 @@ the **cloud** or the **local** backend.
 | `mop`      | cloud   | no       | `true` for Hybrid models — exposes Vacuum/Mop/Vacuum & Mop clean modes. |
 | `rooms`    | cloud   | no       | List of `{ "id": <room id>, "name": "..." }` for Apple Home room selection (Service Area). See [Rooms](#rooms-service-area). |
 | `mapId`    | cloud   | no       | Map the rooms belong to (usually leave blank).          |
+| `roomDiscovery` | cloud | no     | `true`: log the room id sent and the mode the robot reports for each room clean, to match ids to rooms. Default `false`. See [Finding the room ids](#finding-the-room-ids). |
 | `localKey` | local   | yes\*    | Tuya local key (\*required for local).                  |
 | `deviceIp` | both    | no       | Static IP of the robot. Without it the robot is found by UDP discovery. |
 | `protocolVersion` | both | no | Tuya LAN protocol version (`3.3` default, or `3.4` / `3.5` / `3.1`). |
 
 ### Rooms (Service Area)
 
-Apple Home (iOS 18.4+) can show **per‑room selection** for Matter vacuums. The
-eufy cloud doesn't expose the robot's room list (the map, including room names,
-is streamed over a proprietary P2P channel the plugin can't read), so you define
-the rooms yourself:
+Apple Home (iOS 18.4+) can show **per‑room selection** for Matter vacuums.
+
+**Room names are set by hand: the plugin cannot read them from the robot.** On
+these cloud‑only models the room list (the map, including the names you gave
+the rooms in the eufy app) is not available over the LAN or as a device data
+point; the eufy app fetches the map through the cloud over a proprietary
+channel the plugin can't use. So you define the rooms yourself:
 
 ```json
 {
@@ -188,9 +192,33 @@ On a **fresh install** the plugin seeds three editable placeholders
 (`Room 1`–`Room 3`, ids `1`–`3`) into the device config automatically, so they
 appear in the settings UI and Apple Home's Service Area straight away. Later
 restarts **never overwrite** your edits — once the `rooms` key exists (even if
-you empty it), the plugin leaves it alone. To discover the real ids, clean each
-placeholder from Home to see which room it runs, then rename it — and add or
-remove rows — to match your robot's rooms.
+you empty it), the plugin leaves it alone.
+
+#### Finding the room ids
+
+The ids are the robot's own numbers for the rooms of its map, and they stay the
+same until the map is rebuilt. The way to find them is by trial: clean one
+placeholder at a time and see where the robot goes. Setting
+`"roomDiscovery": true` on the device makes this easier to follow in the
+Homebridge log. It sends nothing by itself; it only logs what happens when
+*you* start a room clean:
+
+1. Set `"roomDiscovery": true` and restart Homebridge. The log lists the
+   configured room ids.
+2. In Apple Home, select **one** room (e.g. `Room 1`) and start a clean.
+3. The log shows the id that was sent and what the robot answered, e.g.
+   `room discovery: room id 1 ("Room 1") -> robot reports mode SELECT_ROOM, state CLEANING`.
+   Note which real room the robot goes to, then send it home.
+   If the mode is not `SELECT_ROOM` (e.g. `AUTO`), the robot did not accept
+   that id — there is no such room, or `mapId` is wrong — and it may clean
+   everywhere.
+4. Rename that row to the real room's name. Repeat for the other ids, adding
+   rows (ids `4`, `5`, …) until you have found every room, and removing rows
+   the robot doesn't have.
+5. Set `roomDiscovery` back to `false`.
+
+If no id is accepted, set `mapId` to the robot's map number (`1` for the first
+saved map).
 
 ## Matter setup
 
@@ -214,9 +242,9 @@ appears independently.
 | Matter cluster          | Behaviour                                                                                  |
 | ----------------------- | ------------------------------------------------------------------------------------------ |
 | **RvcRunMode**          | `Cleaning` → start cleaning; `Idle` → return to dock.                                       |
-| **RvcOperationalState** | `pause` / `resume` / `goHome`; reports Running, Paused, Seeking charger, Charging, Docked, Error. |
+| **RvcOperationalState** | `pause` / `resume` / `goHome`; reports Running, Paused, Seeking charger, Charging, Docked, Error. A robot error sets the Error state with a matching error (see [below](#errors-and-low-battery)). |
 | **RvcCleanMode**        | Suction level (`Standard` / `Turbo` / `Max`), or Vacuum / Mop / Vacuum & Mop on `mop` models. |
-| **PowerSource**         | Battery percentage and charge state.                                                        |
+| **PowerSource**         | Battery percentage, charge state, and charge level (OK / Warning / Critical).              |
 | **Identify**            | "Find the robot" (where the model supports it).                                             |
 | **ServiceArea**         | Per‑room selection (see [Rooms](#rooms-service-area)).                                      |
 
@@ -224,6 +252,33 @@ appears independently.
 > robot reports and degrades gracefully otherwise. Note that **Apple Home
 > doesn't surface clean‑mode selection** for vacuums — other Matter controllers
 > (Alexa, Home Assistant, SmartThings) do.
+
+### Errors and low battery
+
+When the robot reports an error, the operational state becomes **Error** and
+the Matter controller shows that the robot needs attention (and automations can
+react to it). It goes back to normal as soon as the robot stops reporting the
+error. Cloud‑backend robots report which error it is, mapped to the closest
+standard Matter error:
+
+| Robot error | Matter error |
+| --- | --- |
+| Trapped, tilted, bumper stuck, wheel off the ground, in a no‑go area, on carpet | Stuck |
+| Wheel stuck or faulty | Wheels jammed |
+| Side or rolling brush stuck or faulty | Brush jammed |
+| Laser or camera blocked or stuck | Navigation sensor obscured |
+| Cannot dock, cannot leave the station | Failed to find charging dock |
+| Dust box missing / dust collector needs cleaning | Dust bin missing / Dust bin full |
+| Water low / water tank missing / dirty tank full | Water tank empty / Water tank missing / Dirty water tank full |
+| Mop cloth came off | Mop cleaning pad missing |
+| Shut down on low power | Low battery |
+| Anything else (battery, fan or pump fault, unknown codes, local‑backend errors) | Unable to complete operation |
+
+The error text itself is in the Homebridge log (`device reports error: …`);
+Matter does not allow a custom text next to a standard error.
+
+The battery's **charge level** is **Critical** at 10 % or less, **Warning** at
+20 % or less, and **OK** above that.
 
 ## Troubleshooting
 
@@ -270,6 +325,9 @@ cd homebridge-eufy-robovac-matter
 npm install
 npm run build
 ```
+
+`npm test` runs the unit tests against the built `dist/` (Node's built‑in test
+runner, synthetic data only — no robot or account needed).
 
 The compiled output goes to `dist/` (which is committed, so a plain install
 needs no build). To use a local checkout with Homebridge, install it by path —
